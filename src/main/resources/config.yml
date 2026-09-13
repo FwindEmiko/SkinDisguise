@@ -1,0 +1,98 @@
+# ══════════════════════════════════════════════════════════════
+# SkinDisguise 头颅皮肤伪装 配置文件
+#
+# 核心机制：玩家把「玩家头颅」戴到头盔栏后，自身皮肤立刻变为
+# 头颅主人的皮肤；摘下头颅（或换成其他头盔）后恢复原本皮肤。
+# 修改后使用 /skindisguise reload 重载（无需重启服务器）。
+# ══════════════════════════════════════════════════════════════
+
+settings:
+  # 伪装时是否把显示名称（Tab 列表 / 头顶 / 聊天）改为头颅主人的名称。
+  # true  = 换皮同时改名（默认）
+  # false = 只换皮肤，保留自己的名字
+  change-display-name: true
+
+  # 改名后 Tab 列表是否跟随显示新名称。
+  # true  = Tab 显示伪装名称（默认）
+  # false = Tab 始终显示玩家原名（头顶/聊天名仍受 change-display-name 控制）
+  update-tab-list: true
+
+  # 自己是否能看到自己的伪装效果（第三人称 F5 视角）。
+  # 说明：Paper 的 setPlayerProfile 会同步到所有可见客户端（包括自己），
+  # 公共 API 无法只对他人可见；此开关为扩展预留，当前无实际效果。
+  self-visible: true
+
+  # 是否只允许头盔栏（护甲槽位最上面一格）的头颅触发伪装。
+  # 预留：当前版本只检测头盔栏，此开关为未来饰品栏等扩展栏位预留。
+  helmet-only: true
+
+  # 玩家退出服务器时清除其伪装状态（内存清理）。
+  # setPlayerProfile 只影响在线会话，重新登录后皮肤由 SkinsRestorer /
+  # 原版登录流程重新下发，因此此开关始终为 true 行为，保留仅为配置兼容。
+  clear-on-quit: true
+
+  # 连续换皮的冷却时间（单位：tick，20 tick = 1 秒；0 = 不限制）。
+  # 用于防止快速切换头盔导致的频繁 profile 刷新。
+  disguise-cooldown-ticks: 0
+
+  # 伪装期间是否禁止使用皮肤类命令（防止与伪装冲突）。
+  block-skin-commands: true
+
+  # 需要拦截的皮肤命令（小写、不含斜杠；默认覆盖 SkinsRestorer 常用别名）。
+  skin-commands:
+    - skin
+    - sr
+    - skinsrestorer
+    - setskin
+
+texture:
+  # 无纹理头颅（例如通过命令生成的、没有皮肤数据的头颅）的处理方式：
+  # true  = 异步查询 Mojang / SkinsRestorer 补全纹理（带缓存）
+  # false = 直接提示「没有皮肤数据，无法伪装」
+  remote-lookup: true
+
+  # 远程纹理查询超时（毫秒）。
+  lookup-timeout-ms: 5000
+
+  # 无法访问 Mojang API 时的第三方皮肤服务兜底：
+  # crafatar = 使用 Crafatar（https://crafatar.com）生成皮肤纹理
+  # none     = 不使用第三方服务，查询失败直接提示
+  fallback-provider: crafatar
+
+  # 纹理缓存：容量上限 / 成功结果过期（小时）/ 失败结果缓存（分钟）。
+  # 失败缓存仅用于“确定查无此人/无纹理”的头颅，瞬时故障不写入失败缓存。
+  cache-size: 500
+  cache-expire-hours: 4
+  negative-cache-minutes: 10
+
+  # 全局并发纹理查询上限（同一时刻最多发起的异步查询任务数）。
+  # 用于防止大量玩家同时佩戴无纹理头颅时打满异步线程/触发 Mojang 限流。
+  max-concurrent-lookups: 4
+
+messages:
+  # 所有消息统一前缀（默认为灰色斜体，与 MiragEdge 其他插件风格一致）
+  prefix: "§7§o"
+
+  # {target} 会替换为头颅主人名称；{player} 会替换为玩家名称；{usage} 为命令用法。
+  disguise-applied: "§7§o你的外貌已变为头颅主人的模样。"
+  disguise-removed: "§7§o你恢复了原本的外貌。"
+  no-texture: "§7§o这个头颅没有皮肤数据，无法伪装。"
+  lookup-failed: "§7§o查询头颅皮肤数据失败，请稍后再试。"
+  lookup-pending: "§7§o正在查询 {target} 的皮肤数据…"
+
+  no-permission: "§c你没有权限使用这个命令。"
+  players-only: "§c这个命令只能由玩家执行。"
+  player-not-found: "§c找不到玩家：{player}。"
+  target-not-found: "§c找不到目标皮肤：{target}。"
+  unknown-command: "§c未知子命令。用法：{usage}"
+
+  reload-success: "§a配置已重载。"
+  cooldown-active: "§c操作过于频繁，请稍后再试。"
+  status-disguised: "§7玩家 §f{player} §7当前处于伪装状态（目标：§f{target}§7）。"
+  status-normal: "§7玩家 §f{player} §7当前没有伪装。"
+  clear-success: "§a已清除 §f{player} §a的伪装。"
+  clear-not-disguised: "§7玩家 §f{player} §7当前没有伪装。"
+  disguise-success: "§a已将 §f{player} §a伪装为 §f{target} §a。"
+  disguise-notify: "§7§o你的外貌已被管理员更改为 {target} 的模样。"
+  skin-command-blocked: "§c伪装期间不能使用皮肤命令，请先摘下头颅。"
+  head-unequipped: "§7§o头颅已从你的头盔栏取下。"

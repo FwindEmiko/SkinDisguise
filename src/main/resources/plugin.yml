@@ -1,0 +1,24 @@
+name: SkinDisguise
+version: '${project.version}'
+main: top.miragedge.skindisguise.SkinDisguise
+api-version: '1.21'
+author: FCelestial
+description: 头颅皮肤伪装 — 佩戴玩家头颅即变为其外观，摘下复原
+softdepend: [SkinsRestorer, Floodgate]
+
+commands:
+  skindisguise:
+    description: 头颅皮肤伪装管理命令
+    usage: /skindisguise <reload|status|clear|disguise>
+    permission: skindisguise.admin
+
+permissions:
+  skindisguise.use:
+    description: 允许通过佩戴头颅触发伪装
+    default: true
+  skindisguise.admin:
+    description: 使用管理命令
+    default: op
+  skindisguise.bypass:
+    description: 绕过伪装期间皮肤命令限制
+    default: false
