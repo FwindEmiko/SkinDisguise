@@ -31,10 +31,14 @@
     </repositories>
 
     <dependencies>
+        <!-- 目标运行服 Leaf 26.2-124（Implementing API 26.2.build.124-alpha）：
+             编译期使用同一 API build，避免用 1.21.4 旧 API 猜测兼容性。
+             Paper 26.2 API 的 class file 版本为 Java 25，构建需 JDK 25；
+             插件自身字节码仍保持 release 21，Java 21+ 服务器可加载。 -->
         <dependency>
             <groupId>io.papermc.paper</groupId>
             <artifactId>paper-api</artifactId>
-            <version>1.21.4-R0.1-SNAPSHOT</version>
+            <version>26.2.build.124-stable</version>
             <scope>provided</scope>
         </dependency>
         <!-- SkinsRestorer API — 离线服皮肤恢复与纹理补全（softdepend，不强制要求） -->
@@ -63,6 +67,13 @@
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>5.10.2</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- 单元测试 Mock：Bukkit 接口 + JavaPlugin 状态机测试（不启动真实服务器） -->
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <version>5.25.0</version>
             <scope>test</scope>
         </dependency>
     </dependencies>

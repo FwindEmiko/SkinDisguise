@@ -3,7 +3,6 @@ package top.miragedge.skindisguise.manager;
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
 import net.kyori.adventure.text.Component;
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.integration.SkinsRestorerIntegration;
@@ -176,7 +175,7 @@ public final class DisguiseManager {
 
     private void scheduleSkinsRestorerRestoreVerification(UUID uuid, DisguiseContext context) {
         plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
-            Player player = Bukkit.getPlayer(uuid);
+            Player player = plugin.getServer().getPlayer(uuid);
             if (player == null || !player.isOnline()) {
                 originalProfiles.remove(uuid);
                 return;
@@ -242,7 +241,7 @@ public final class DisguiseManager {
     /** 清除所有在线玩家的伪装（插件禁用时调用）。 */
     public void clearAllDisguises() {
         for (UUID uuid : new HashSet<>(contexts.keySet())) {
-            Player player = Bukkit.getPlayer(uuid);
+            Player player = plugin.getServer().getPlayer(uuid);
             if (player != null && player.isOnline()) {
                 removeDisguise(player);
             }
@@ -260,7 +259,7 @@ public final class DisguiseManager {
                 && !skin.ownerName().equalsIgnoreCase(player.getName())) {
             name = skin.ownerName();
         }
-        PlayerProfile profile = Bukkit.createProfile(uuid, name);
+        PlayerProfile profile = player.getServer().createProfile(uuid, name);
         profile.setProperty(new ProfileProperty("textures", skin.value(), skin.signature()));
         return profile;
     }
