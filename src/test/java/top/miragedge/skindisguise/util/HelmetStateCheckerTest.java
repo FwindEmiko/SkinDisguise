@@ -18,6 +18,7 @@ import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.manager.DisguiseManager;
 import top.miragedge.skindisguise.skin.SkinData;
 import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
+import top.miragedge.skindisguise.skin.SkinExtractor.RawTextures;
 import top.miragedge.skindisguise.skin.SkinResolver;
 
 import java.util.Set;
@@ -69,6 +70,22 @@ class HelmetStateCheckerTest {
         resolver = mock(SkinResolver.class);
         inventory = mock(PlayerInventory.class);
         manager = new DisguiseManager(plugin);
+
+        // 带纹理的头颅走异步解码快路径：这里直接返回解析结果（等价于 decode）
+        when(resolver.resolve(any(RawTextures.class))).thenAnswer(invocation -> {
+            RawTextures raw = invocation.getArgument(0);
+            return CompletableFuture.completedFuture(new SkinData(
+                    raw.ownerUuid(), raw.ownerName(), raw.value(), raw.signature(),
+                    SkinData.SkinModel.CLASSIC));
+        });
+        // 两参重载：有在线 profile 快照走快路径，否则走网络解析（由各用例单独 stub）
+        when(resolver.resolve(any(HeadOwner.class), any())).thenAnswer(invocation -> {
+            RawTextures hint = invocation.getArgument(1);
+            if (hint != null) {
+                return resolver.resolve(hint);
+            }
+            return resolver.resolve((HeadOwner) invocation.getArgument(0));
+        });
 
         when(plugin.getServer()).thenReturn(server);
         when(plugin.getConfig()).thenReturn(new YamlConfiguration());

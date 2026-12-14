@@ -1,12 +1,12 @@
 package top.miragedge.skindisguise.skin;
 
-import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
 import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.cache.SkinCache;
 import top.miragedge.skindisguise.integration.FloodgateIntegration;
 import top.miragedge.skindisguise.integration.SkinsRestorerIntegration;
 import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
+import top.miragedge.skindisguise.skin.SkinExtractor.RawTextures;
+import top.miragedge.skindisguise.util.Threads;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -81,10 +81,64 @@ public final class SkinResolver {
         return inFlight;
     }
 
+    /**
+     * 已拿到原始纹理（在线玩家 profile、头颅自带 textures）时走快路径：
+     * 不做任何网络查询，只把 base64/JSON 解码放到异步线程。
+     */
+    public CompletableFuture<SkinData> resolve(RawTextures raw) {
+        if (raw == null) {
+            return CompletableFuture.failedFuture(new SkinLookupException("纹理数据为空"));
+        }
+        CompletableFuture<SkinData> future = new CompletableFuture<>();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                future.complete(SkinExtractor.decode(raw));
+            } catch (Throwable throwable) {
+                future.completeExceptionally(throwable);
+            }
+        });
+        return future;
+    }
+
+    /**
+     * 只查 SkinsRestorer 皮肤库（本地数据库，不联网），用于关闭远程查询时的恢复路径。
+     * 同样在异步线程执行，主线程不碰 SR 存储。
+     */
+    public CompletableFuture<SkinData> resolveStored(HeadOwner owner) {
+        if (owner == null) {
+            return CompletableFuture.failedFuture(new SkinLookupException("解析目标为空"));
+        }
+        CompletableFuture<SkinData> future = new CompletableFuture<>();
+        plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                Threads.requireOffMain("SkinResolver.resolveStored");
+                SkinData stored = owner.name() == null || owner.name().isBlank()
+                        ? null : SkinsRestorerIntegration.lookupStoredSkin(owner.name());
+                if (stored == null) {
+                    future.completeExceptionally(new SkinLookupException("SR 皮肤库无记录", true));
+                    return;
+                }
+                future.complete(stored);
+            } catch (Throwable throwable) {
+                future.completeExceptionally(throwable);
+            }
+        });
+        return future;
+    }
+
+    /** 有在线玩家 profile 快照时优先用它，避免一次网络查询。 */
+    public CompletableFuture<SkinData> resolve(HeadOwner owner, RawTextures onlineHint) {
+        if (onlineHint != null) {
+            return resolve(onlineHint);
+        }
+        return resolve(owner);
+    }
+
     private void scheduleLookup(String key, HeadOwner owner, CompletableFuture<SkinData> future) {
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, () -> {
             boolean acquired = false;
             try {
+                Threads.requireOffMain("SkinResolver.fetch");
                 lookupPermits.acquire();
                 acquired = true;
                 SkinData data = fetch(owner);
@@ -123,9 +177,23 @@ public final class SkinResolver {
     }
 
     private SkinData fetch(HeadOwner owner) throws SkinLookupException {
-        // 0. 基岩版 UUID 不是 Mojang UUID，走 SR 皮肤库/在线玩家 profile
+        Threads.requireOffMain("SkinResolver.fetch");
+
+        // 0. 离线服：SR 皮肤库里通常已经存着玩家自己的皮肤（先查库，省一次 Mojang 往返）
+        if (owner.name() != null && !owner.name().isBlank()) {
+            try {
+                SkinData stored = SkinsRestorerIntegration.lookupStoredSkin(owner.name());
+                if (stored != null) {
+                    return stored;
+                }
+            } catch (Throwable ignored) {
+                // SR 不可用/查询失败 → 继续走后面的链路
+            }
+        }
+
+        // 1. 基岩版 UUID 不是 Mojang UUID，只能走 SR 皮肤库（上面已尝试）
         if (FloodgateIntegration.isBedrockUuid(owner.uuid())) {
-            return fetchBedrockSkin(owner);
+            throw new SkinLookupException("基岩版玩家皮肤不可用（非 Mojang UUID，且 SR 皮肤库无记录）", false);
         }
 
         // 1. SkinsRestorer 在线时优先走 SR 的 Mojang 连接
@@ -169,25 +237,6 @@ public final class SkinResolver {
             throw new SkinLookupException("未找到该名称/UUID 的皮肤", true);
         }
         return null;
-    }
-
-    private SkinData fetchBedrockSkin(HeadOwner owner) throws SkinLookupException {
-        if (owner.name() != null && !owner.name().isBlank()) {
-            SkinData stored = SkinsRestorerIntegration.lookupStoredSkin(owner.name());
-            if (stored != null) {
-                return stored;
-            }
-        }
-        if (owner.uuid() != null) {
-            Player online = Bukkit.getPlayer(owner.uuid());
-            if (online != null) {
-                Optional<SkinData> direct = SkinExtractor.extractTextures(online.getPlayerProfile());
-                if (direct.isPresent()) {
-                    return direct.get();
-                }
-            }
-        }
-        throw new SkinLookupException("基岩版玩家皮肤不可用（非 Mojang UUID，且无 SR 存储/在线 profile）", false);
     }
 
     private RemoteSkinFetcher fetcher() {

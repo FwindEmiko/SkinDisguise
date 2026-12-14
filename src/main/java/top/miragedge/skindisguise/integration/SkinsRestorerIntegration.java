@@ -7,7 +7,6 @@ import net.skinsrestorer.api.property.InputDataResult;
 import net.skinsrestorer.api.property.MojangSkinDataResult;
 import net.skinsrestorer.api.property.SkinProperty;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
 import top.miragedge.skindisguise.skin.SkinData;
 import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
 import top.miragedge.skindisguise.skin.TexturesCodec;
@@ -69,29 +68,12 @@ public final class SkinsRestorerIntegration {
     }
 
     /**
-     * 让 SR 重新应用玩家存储的皮肤（摘下头颅恢复的正确路径）。
-     *
-     * @return true 表示 SR 已受理（未抛异常）。注意 SR 的 applySkin 是异步
-     *         调度后立即返回，不代表皮肤已实际恢复；调用方应保留快照兜底。
-     */
-    public static boolean restoreSkin(Player player) {
-        if (!isAvailable() || api == null || player == null) {
-            return false;
-        }
-        try {
-            api.getSkinApplier(Player.class).applySkin(player);
-            return true;
-        } catch (Throwable throwable) {
-            Bukkit.getLogger().log(Level.WARNING,
-                    "[SkinDisguise] SkinsRestorer 恢复皮肤失败: " + throwable.getMessage());
-            return false;
-        }
-    }
-
-    /**
      * 通过 SR 的 Mojang 连接查询皮肤纹理。
      * 优先按 UUID，其次按名称（SR 内部会处理名称 → UUID）。
      * 任何失败返回 null（调用方继续自有 HTTP 兜底）。
+     *
+     * <p><b>只允许异步线程调用</b>：SR 内部可能同步联网/查库。过去用于恢复的
+     * applySkin 已删除，恢复改走「异步查皮肤 → 主线程 setPlayerProfile」。</p>
      */
     public static SkinData lookupSkin(HeadOwner owner) {
         if (!isAvailable() || api == null || owner == null) {

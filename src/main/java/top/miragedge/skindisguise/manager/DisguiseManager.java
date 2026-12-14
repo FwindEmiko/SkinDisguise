@@ -7,6 +7,9 @@ import org.bukkit.entity.Player;
 import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.integration.SkinsRestorerIntegration;
 import top.miragedge.skindisguise.skin.SkinData;
+import top.miragedge.skindisguise.skin.SkinExtractor;
+import top.miragedge.skindisguise.skin.SkinResolver;
+import top.miragedge.skindisguise.util.GenerationGuard;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -27,14 +30,14 @@ import java.util.concurrent.ConcurrentHashMap;
  *   状态持续到 /skindisguise clear、玩家退出或插件禁用（重新戴上头颅时
  *   仍会被头颅接管，转为自动伪装）。
  *
- * 恢复策略（按优先级）：
- * 1. SkinsRestorer 在线 → 调用 SR API 重新应用玩家存储的皮肤。
- *    SR 的 applySkin 是异步“受理”，因此快照会保留到确认 SR 生效（延迟校验
- *    profile 已离开伪装纹理）后才删除，SR 失败时仍可用快照兜底。
- * 2. SR 不可用/失败 → 用保存的原始 profile 快照恢复。
+ * 恢复策略（全异步，主线程不做任何阻塞操作）：
+ * 1. 摘下瞬间：主线程清状态、还原 Tab 名、把已知 profile 快照先贴回去（纯下发，无 IO）；
+ * 2. 随后异步解析玩家真实皮肤（SR 皮肤库 → SR Mojang → HTTP）；
+ * 3. 解析完成后回主线程，仅当「代号未变」且「玩家没有重新伪装」时才 setPlayerProfile。
+ *    迟到结果一律丢弃，快速换戴不会被旧结果覆盖。
  *
- * 线程模型：所有公开方法必须在主线程调用（Bukkit API 要求）。
- * 内部集合使用 ConcurrentHashMap 仅为防御性并发，不改变调用约束。
+ * 线程模型：所有公开方法在主线程调用（Bukkit API 要求）；内部把查询/解析全部
+ * 丢给 {@link SkinResolver} 的异步线程，主线程只做非阻塞的 profile/Tab 下发。
  */
 public final class DisguiseManager {
 
@@ -52,14 +55,13 @@ public final class DisguiseManager {
     /** 合法显示名的最大长度（Minecraft 玩家名上限）。 */
     private static final int MAX_NAME_LENGTH = 16;
 
-    /** SR 异步恢复的确认延迟（tick）；太短可能 SR 尚未生效。 */
-    private static final long SR_RESTORE_VERIFY_DELAY_TICKS = 20L;
-
     private final SkinDisguise plugin;
 
     private final Map<UUID, PlayerProfile> originalProfiles = new ConcurrentHashMap<>();
     private final Map<UUID, DisguiseContext> contexts = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastChangeMillis = new ConcurrentHashMap<>();
+    /** 换戴/摘下代号：异步恢复结果只在代号未变时写回，防止迟到覆盖。 */
+    private final GenerationGuard generation = new GenerationGuard();
 
     public DisguiseManager(SkinDisguise plugin) {
         this.plugin = plugin;
@@ -105,6 +107,8 @@ public final class DisguiseManager {
         originalProfiles.putIfAbsent(uuid, player.getPlayerProfile());
         Component originalListName = player.playerListName();
 
+        // 推进代号：任何还在路上的“恢复”结果都不允许覆盖这次新伪装
+        generation.next(uuid);
         player.setPlayerProfile(buildProfile(player, skin));
         contexts.put(uuid, new DisguiseContext(skin, pinned, originalListName));
         lastChangeMillis.put(uuid, now);
@@ -135,64 +139,73 @@ public final class DisguiseManager {
      * @return true 表示此前确实处于伪装状态（本次执行了恢复）
      */
     public boolean removeDisguise(Player player) {
+        return removeDisguise(player, true);
+    }
+
+    /**
+     * 摘下恢复（全异步）。
+     *
+     * <p>主线程只做三件非阻塞的事：清状态、还原 Tab 名、把已知 profile 快照先贴回去。
+     * 玩家真实皮肤（SR 皮肤库 / Mojang）的查询全部在异步线程完成；回到主线程后只有
+     * 代号仍是当前值、且玩家没有重新伪装时才写回，迟到的结果会被丢弃。</p>
+     *
+     * @param allowAsync false 用于插件禁用等场景（只做同步快照恢复，不发起异步查询）
+     */
+    public boolean removeDisguise(Player player, boolean allowAsync) {
         UUID uuid = player.getUniqueId();
         DisguiseContext context = contexts.remove(uuid);
-        PlayerProfile fallback = originalProfiles.get(uuid);
-        lastChangeMillis.remove(uuid);
         if (context == null) {
             return false;
         }
-
-        boolean restored = false;
-        if (SkinsRestorerIntegration.isAvailable()) {
-            try {
-                restored = SkinsRestorerIntegration.restoreSkin(player);
-            } catch (Throwable throwable) {
-                plugin.getLogger().warning(
-                        "通过 SkinsRestorer 恢复 " + player.getName() + " 的皮肤时发生异常，回退到 profile 快照。");
-            }
-        }
-
-        if (restored) {
-            // SR 是异步“受理”：保留快照到确认生效；确认失败或玩家已重新伪装则放弃恢复动作
-            scheduleSkinsRestorerRestoreVerification(uuid, context);
-        } else {
-            originalProfiles.remove(uuid);
-            if (fallback != null) {
-                player.setPlayerProfile(fallback);
-                restored = true;
-            }
-        }
-
+        long generation = this.generation.next(uuid);
+        lastChangeMillis.remove(uuid);
         restoreListName(player, context.originalListName());
 
-        if (!restored) {
-            plugin.getLogger().warning(
-                    "未能恢复 " + player.getName() + " 的原始皮肤（SkinsRestorer 不可用且没有 profile 快照）。");
+        // 主线程仅下发已知快照（非阻塞）；真正皮肤在异步解析完成后覆盖
+        PlayerProfile snapshot = originalProfiles.get(uuid);
+        if (snapshot != null) {
+            player.setPlayerProfile(snapshot);
         }
-        return true;
-    }
 
-    private void scheduleSkinsRestorerRestoreVerification(UUID uuid, DisguiseContext context) {
-        plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
-            Player player = plugin.getServer().getPlayer(uuid);
-            if (player == null || !player.isOnline()) {
+        SkinResolver resolver = plugin.getSkinResolver();
+        if (!allowAsync || !SkinsRestorerIntegration.isAvailable() || resolver == null) {
+            originalProfiles.remove(uuid);
+            return true;
+        }
+
+        String name = player.getName();
+        SkinExtractor.HeadOwner owner = new SkinExtractor.HeadOwner(uuid, name);
+        // 关闭远程查询时只查 SR 本地皮肤库（异步），不发起任何网络请求
+        java.util.concurrent.CompletableFuture<SkinData> restore = plugin.isRemoteLookup()
+                ? resolver.resolve(owner)
+                : resolver.resolveStored(owner);
+        restore.whenComplete((skin, throwable) -> {
+            if (throwable != null || skin == null) {
                 originalProfiles.remove(uuid);
                 return;
             }
-            // 已重新伪装：保留原快照作为新的兜底，不覆盖当前伪装
-            if (isDisguised(uuid)) {
-                return;
-            }
-            PlayerProfile snapshot = originalProfiles.remove(uuid);
-            if (snapshot == null) {
-                return;
-            }
-            // 若 SR 已生效，profile 应已离开伪装纹理；仍在伪装纹理内则用快照兜底
-            if (profileMatches(player, context.skin().value())) {
-                player.setPlayerProfile(snapshot);
-            }
-        }, SR_RESTORE_VERIFY_DELAY_TICKS);
+            plugin.getServer().getScheduler().runTask(plugin, () -> {
+                Player online = plugin.getServer().getPlayer(uuid);
+                if (online == null || !online.isOnline()) {
+                    originalProfiles.remove(uuid);
+                    return;
+                }
+                // 迟到结果：期间又换戴/摘下过，或已重新处于伪装状态 → 丢弃
+                if (!DisguiseManager.this.generation.isCurrent(uuid, generation) || isDisguised(uuid)) {
+                    return;
+                }
+                online.setPlayerProfile(buildRestoreProfile(online, skin));
+                originalProfiles.remove(uuid);
+            });
+        });
+        return true;
+    }
+
+    /** 恢复用 profile：UUID/名称保持玩家自身，只替换纹理（不改名）。 */
+    private PlayerProfile buildRestoreProfile(Player player, SkinData skin) {
+        PlayerProfile profile = player.getServer().createProfile(player.getUniqueId(), player.getName());
+        profile.setProperty(new ProfileProperty("textures", skin.value(), skin.signature()));
+        return profile;
     }
 
     private void restoreListName(Player player, Component originalListName) {
@@ -236,6 +249,7 @@ public final class DisguiseManager {
         originalProfiles.remove(uuid);
         contexts.remove(uuid);
         lastChangeMillis.remove(uuid);
+        generation.clear(uuid);
     }
 
     /** 清除所有在线玩家的伪装（插件禁用时调用）。 */
@@ -243,7 +257,8 @@ public final class DisguiseManager {
         for (UUID uuid : new HashSet<>(contexts.keySet())) {
             Player player = plugin.getServer().getPlayer(uuid);
             if (player != null && player.isOnline()) {
-                removeDisguise(player);
+                // 插件禁用：不发起异步查询，只做同步快照恢复
+                removeDisguise(player, false);
             }
         }
         originalProfiles.clear();

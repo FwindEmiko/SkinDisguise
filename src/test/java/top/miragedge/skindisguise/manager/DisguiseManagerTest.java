@@ -16,12 +16,15 @@ import org.mockito.Mockito;
 import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.integration.SkinsRestorerIntegration;
 import top.miragedge.skindisguise.skin.SkinData;
+import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
+import top.miragedge.skindisguise.skin.SkinResolver;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
@@ -40,7 +43,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 伪装状态机回归：戴/摘、快照恢复、SkinsRestorer 异步恢复的延迟校验。
+ * 伪装状态机回归：戴/摘、快照恢复、异步皮肤恢复与迟到结果丢弃。
  *
  * 这些用例不启动服务器，使用 Mockito 模拟 Bukkit 接口；验证的是插件的
  * 状态机与 API 调用序列，不能替代真实客户端/服务端的皮肤观感验证。
@@ -58,9 +61,8 @@ class DisguiseManagerTest {
 
     /** setPlayerProfile 后模拟服务端回读到的当前 profile。 */
     private final AtomicReference<PlayerProfile> currentProfile = new AtomicReference<>();
-    /** 捕获 runTaskLater：延迟任务与延迟 tick。 */
-    private final List<Runnable> delayedTasks = new ArrayList<>();
-    private final List<Long> delayedDelays = new ArrayList<>();
+    /** 捕获 runTask：主线程回调立即执行，便于断言异步结果写回。 */
+    private final List<Runnable> mainThreadTasks = new ArrayList<>();
 
     private DisguiseManager manager;
     private MockedStatic<SkinsRestorerIntegration> skinsRestorer;
@@ -77,12 +79,14 @@ class DisguiseManagerTest {
         when(plugin.getCooldownTicks()).thenReturn(0);
         when(plugin.isChangeDisplayName()).thenReturn(true);
         when(plugin.isUpdateTabList()).thenReturn(true);
+        when(plugin.isRemoteLookup()).thenReturn(true);
         when(server.getScheduler()).thenReturn(scheduler);
-        when(scheduler.runTaskLater(any(), any(Runnable.class), anyLong())).thenAnswer(invocation -> {
-            delayedTasks.add(invocation.getArgument(1));
-            delayedDelays.add(invocation.getArgument(2));
+        when(scheduler.runTask(any(), any(Runnable.class))).thenAnswer(invocation -> {
+            mainThreadTasks.add(invocation.getArgument(1));
             return mock(BukkitTask.class);
         });
+        when(scheduler.runTaskLater(any(), any(Runnable.class), anyLong()))
+                .thenReturn(mock(BukkitTask.class));
 
         player = mock(Player.class);
         originalListName = Component.text("Alice");
@@ -159,67 +163,65 @@ class DisguiseManagerTest {
     }
 
     @Test
-    void skinsRestorerRestoreWaitsForVerificationAndFallsBackWhenStillDisguised() {
+    void unequipRestoresResolvedSkinAsynchronouslyWithoutBlockingMainThread() {
         skinsRestorer.when(SkinsRestorerIntegration::isAvailable).thenReturn(true);
-        skinsRestorer.when(() -> SkinsRestorerIntegration.restoreSkin(player)).thenReturn(true);
+        SkinResolver resolver = mock(SkinResolver.class);
+        SkinData ownSkin = skin("Alice", "aliceTexture");
+        when(resolver.resolve(any(HeadOwner.class))).thenReturn(CompletableFuture.completedFuture(ownSkin));
+        when(plugin.getSkinResolver()).thenReturn(resolver);
 
         manager.applyDisguise(player, skin("Notch", "notchTexture"));
         manager.removeDisguise(player);
 
-        // SR 只是受理：立即回读仍应是伪装 profile，且尚未用快照兜底
-        assertNotSame(originalProfile, currentProfile.get());
-        assertEquals(1, delayedTasks.size());
-        assertEquals(20L, delayedDelays.get(0));
-        verify(player, never()).setPlayerProfile(originalProfile);
-
-        // 20 tick 后 SR 仍未生效（profile 还是伪装纹理）→ 快照兜底
-        delayedTasks.get(0).run();
+        // 主线程先贴回快照（非阻塞），异步结果尚未写回
         assertSame(originalProfile, currentProfile.get());
-        verify(player).setPlayerProfile(originalProfile);
+
+        // 异步结果回到主线程 → 用解析到的真实皮肤覆盖
+        for (Runnable task : new ArrayList<>(mainThreadTasks)) {
+            task.run();
+        }
+        PlayerProfile restored = currentProfile.get();
+        assertNotSame(originalProfile, restored);
+        verify(restored).setProperty(new ProfileProperty("textures", "aliceTexture", "sig-aliceTexture"));
+        // 恢复 profile 必须保持玩家自己的名字，不能变成头颅主人的名字
+        verify(server).createProfile(PLAYER_ID, "Alice");
     }
 
     @Test
-    void skinsRestorerRestoreKeepsSnapshotButDoesNotOverrideSuccessfulRestore() {
+    void lateRestoreDoesNotOverrideNewDisguise() {
         skinsRestorer.when(SkinsRestorerIntegration::isAvailable).thenReturn(true);
-        skinsRestorer.when(() -> SkinsRestorerIntegration.restoreSkin(player)).thenReturn(true);
+        SkinResolver resolver = mock(SkinResolver.class);
+        CompletableFuture<SkinData> pending = new CompletableFuture<>();
+        when(resolver.resolve(any(HeadOwner.class))).thenReturn(pending);
+        when(plugin.getSkinResolver()).thenReturn(resolver);
 
         manager.applyDisguise(player, skin("Notch", "notchTexture"));
         manager.removeDisguise(player);
 
-        // 模拟 SR 在这 20 tick 内已经恢复成功
-        currentProfile.set(originalProfile);
-        delayedTasks.get(0).run();
-
-        verify(player, never()).setPlayerProfile(originalProfile);
-        assertSame(originalProfile, currentProfile.get());
-    }
-
-    @Test
-    void skinsRestorerRejectionFallsBackImmediately() {
-        skinsRestorer.when(SkinsRestorerIntegration::isAvailable).thenReturn(true);
-        skinsRestorer.when(() -> SkinsRestorerIntegration.restoreSkin(player)).thenReturn(false);
-
-        manager.applyDisguise(player, skin("Notch", "notchTexture"));
-        manager.removeDisguise(player);
-
-        assertSame(originalProfile, currentProfile.get());
-        assertTrue(delayedTasks.isEmpty());
-    }
-
-    @Test
-    void redisguiseBeforeVerificationDoesNotRestoreStaleSnapshot() {
-        skinsRestorer.when(SkinsRestorerIntegration::isAvailable).thenReturn(true);
-        skinsRestorer.when(() -> SkinsRestorerIntegration.restoreSkin(player)).thenReturn(true);
-
-        manager.applyDisguise(player, skin("Notch", "notchTexture"));
-        manager.removeDisguise(player);
+        // 玩家在异步恢复完成前又戴上了另一颗头颅
         manager.applyDisguise(player, skin("Herobrine", "herobrineTexture"));
+        PlayerProfile disguisedAgain = currentProfile.get();
 
-        delayedTasks.get(0).run();
+        // 迟到的恢复结果返回 → 必须被代号守卫丢弃
+        pending.complete(skin("Alice", "aliceTexture"));
+        for (Runnable task : new ArrayList<>(mainThreadTasks)) {
+            task.run();
+        }
 
-        // 已重新伪装：延迟校验必须放弃快照恢复
+        assertSame(disguisedAgain, currentProfile.get());
         assertTrue(manager.isDisguised(PLAYER_ID));
-        verify(player, never()).setPlayerProfile(originalProfile);
+    }
+
+    @Test
+    void clearAllDisguisesDoesNotRequireAsyncResolver() {
+        skinsRestorer.when(SkinsRestorerIntegration::isAvailable).thenReturn(true);
+        when(plugin.getSkinResolver()).thenReturn(null);
+        manager.applyDisguise(player, skin("Notch", "notchTexture"));
+
+        manager.clearAllDisguises();
+
+        assertFalse(manager.isDisguised(PLAYER_ID));
+        assertSame(originalProfile, currentProfile.get());
     }
 
     private static SkinData skin(String name, String value) {

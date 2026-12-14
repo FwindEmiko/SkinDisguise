@@ -170,6 +170,10 @@ public final class SkinDisguise extends JavaPlugin {
         return skinCache;
     }
 
+    public SkinResolver getSkinResolver() {
+        return skinResolver;
+    }
+
     public boolean isChangeDisplayName() {
         return changeDisplayName;
     }

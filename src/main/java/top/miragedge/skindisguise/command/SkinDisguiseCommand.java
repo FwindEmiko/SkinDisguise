@@ -8,11 +8,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import top.miragedge.skindisguise.SkinDisguise;
 import top.miragedge.skindisguise.integration.FloodgateIntegration;
-import top.miragedge.skindisguise.integration.SkinsRestorerIntegration;
 import top.miragedge.skindisguise.manager.DisguiseManager;
 import top.miragedge.skindisguise.skin.SkinData;
 import top.miragedge.skindisguise.skin.SkinExtractor;
 import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
+import top.miragedge.skindisguise.skin.SkinExtractor.RawTextures;
 import top.miragedge.skindisguise.skin.SkinResolver;
 import top.miragedge.skindisguise.util.Messages;
 
@@ -110,9 +110,10 @@ public final class SkinDisguiseCommand implements TabExecutor {
         // 仅当头盔栏头颅确为“触发当前伪装的那颗”时才取下归还，避免误操作无关头颅
         ItemStack helmet = target.getInventory().getHelmet();
         if (SkinExtractor.isPlayerHead(helmet)) {
-            Optional<SkinData> helmetSkin = SkinExtractor.extractTextures(helmet);
+            // 只比较原始纹理字符串，不在主线程做 base64/JSON 解码
+            Optional<RawTextures> helmetSkin = SkinExtractor.rawTextures(helmet);
             boolean isTriggerHead = helmetSkin
-                    .map(skin -> skin.value().equals(context.skin().value()))
+                    .map(raw -> raw.value().equals(context.skin().value()))
                     .orElse(false);
             if (isTriggerHead) {
                 target.getInventory().setHelmet(null);
@@ -145,28 +146,36 @@ public final class SkinDisguiseCommand implements TabExecutor {
             return;
         }
 
-        // 目标在线 → 直接取当前 profile 的纹理；无纹理 → 异步解析
+        // 目标在线 → 主线程只读原始纹理字符串，解码/查询全部交给异步线程
         Player skinPlayer = FloodgateIntegration.resolvePlayer(skinTargetRaw);
         if (skinPlayer != null) {
-            SkinExtractor.extractTextures(skinPlayer.getPlayerProfile()).ifPresentOrElse(
-                    skin -> applyAndNotify(sender, target, skin),
-                    () -> resolveAsync(sender, target,
-                            new HeadOwner(skinPlayer.getUniqueId(), skinPlayer.getName()), skinTargetRaw));
+            Optional<RawTextures> raw = SkinExtractor.rawTextures(skinPlayer.getPlayerProfile());
+            if (raw.isPresent()) {
+                resolveRawAsync(sender, target, raw.get(), skinTargetRaw);
+                return;
+            }
+            resolveAsync(sender, target,
+                    new HeadOwner(skinPlayer.getUniqueId(), skinPlayer.getName()), skinTargetRaw);
             return;
         }
 
-        // 目标离线 → 先查 SR 皮肤库（离线服上 SR 存着玩家的皮肤），再走 Mojang 解析
-        SkinData stored = SkinsRestorerIntegration.lookupStoredSkin(skinTargetRaw);
-        if (stored != null) {
-            applyAndNotify(sender, target, stored);
-            return;
-        }
+        // 目标离线 → 解析链内部会先查 SR 皮肤库（异步），主线程不做任何查库
         resolveAsync(sender, target, new HeadOwner(null, skinTargetRaw), skinTargetRaw);
     }
 
     private void resolveAsync(CommandSender sender, Player target, HeadOwner owner, String displayTarget) {
         Messages.send(sender, plugin, "lookup-pending", Map.of("target", displayTarget));
-        CompletableFuture<SkinData> future = skinResolver.resolve(owner);
+        handleResolved(sender, target, displayTarget, skinResolver.resolve(owner));
+    }
+
+    /** 已拿到原始纹理：解码走异步线程，主线程只负责最后的 profile 下发。 */
+    private void resolveRawAsync(CommandSender sender, Player target, RawTextures raw, String displayTarget) {
+        Messages.send(sender, plugin, "lookup-pending", Map.of("target", displayTarget));
+        handleResolved(sender, target, displayTarget, skinResolver.resolve(raw));
+    }
+
+    private void handleResolved(CommandSender sender, Player target, String displayTarget,
+                                CompletableFuture<SkinData> future) {
         future.whenComplete((skin, throwable) -> {
             if (!plugin.isEnabled()) {
                 return;

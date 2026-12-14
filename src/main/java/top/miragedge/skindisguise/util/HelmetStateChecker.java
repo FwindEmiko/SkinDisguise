@@ -7,6 +7,7 @@ import top.miragedge.skindisguise.manager.DisguiseManager;
 import top.miragedge.skindisguise.skin.SkinData;
 import top.miragedge.skindisguise.skin.SkinExtractor;
 import top.miragedge.skindisguise.skin.SkinExtractor.HeadOwner;
+import top.miragedge.skindisguise.skin.SkinExtractor.RawTextures;
 import top.miragedge.skindisguise.skin.SkinResolver;
 
 import java.util.Map;
@@ -84,10 +85,11 @@ public final class HelmetStateChecker {
             return;
         }
 
-        Optional<SkinData> direct = SkinExtractor.extractTextures(helmet);
+        // 主线程只读原始纹理字符串；base64/JSON 解码放到异步线程，避免主线程做 CPU 解析
+        Optional<RawTextures> direct = SkinExtractor.rawTextures(helmet);
         if (direct.isPresent()) {
             lastFailedFingerprint.remove(uuid);
-            applyResolved(player, direct.get());
+            applyWhenReady(player, owner, skinResolver.resolve(direct.get()), "lookup-failed");
             return;
         }
 
@@ -99,7 +101,16 @@ public final class HelmetStateChecker {
             return;
         }
 
-        CompletableFuture<SkinData> future = skinResolver.resolve(owner);
+        // 在线玩家 profile 的原始纹理在主线程读取（字符串拷贝），再交给异步解码/查询
+        applyWhenReady(player, owner, skinResolver.resolve(owner, onlineHint(owner)), "lookup-failed");
+    }
+
+    /**
+     * 异步结果回到主线程后再应用：期间头盔被换掉则按当前实际状态重新判定，
+     * 绝不把过期的查询结果写回去。
+     */
+    private void applyWhenReady(Player player, HeadOwner owner, CompletableFuture<SkinData> future,
+                                String failureKey) {
         future.whenComplete((skin, throwable) -> {
             if (!plugin.isEnabled()) {
                 return;
@@ -109,7 +120,7 @@ public final class HelmetStateChecker {
                     return;
                 }
                 if (throwable != null || skin == null) {
-                    notifyFailure(player, owner, "lookup-failed");
+                    notifyFailure(player, owner, failureKey);
                     return;
                 }
                 HeadOwner current = SkinExtractor.headOwner(player.getInventory().getHelmet());
@@ -118,10 +129,25 @@ public final class HelmetStateChecker {
                     scheduleCheck(player);
                     return;
                 }
-                lastFailedFingerprint.remove(uuid);
+                lastFailedFingerprint.remove(player.getUniqueId());
                 applyResolved(player, skin);
             });
         });
+    }
+
+    /**
+     * 主线程读取在线玩家 profile 的原始纹理（只做字符串拷贝，不解码），
+     * 作为免网络快路径；玩家不在线时返回 null。
+     */
+    private RawTextures onlineHint(HeadOwner owner) {
+        if (owner == null || owner.uuid() == null) {
+            return null;
+        }
+        Player online = plugin.getServer().getPlayer(owner.uuid());
+        if (online == null || !online.isOnline()) {
+            return null;
+        }
+        return SkinExtractor.rawTextures(online.getPlayerProfile()).orElse(null);
     }
 
     /** 清除与当前头盔 owner 不一致的旧自动伪装（pinned 不受影响）。 */
